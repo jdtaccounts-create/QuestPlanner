@@ -4,7 +4,7 @@
 
 - Dépôt GitHub : `jdtaccounts-create/QuestPlanner`
 - Identifiant Tauri : `fr.moufle.questplanner`
-- Clé privée de signature locale : `C:\Users\Moufle\.tauri\updater-keys\questplanner.key`
+- Clé privée de signature locale : `$env:USERPROFILE\.tauri\updater-keys\questplanner.key`
 - Clé publique : enregistrée dans `src-tauri/tauri.conf.json`
 
 Ne jamais afficher ni commiter le contenu de la clé privée. La clé sert à signer
@@ -32,7 +32,7 @@ l’interface de QuestPlanner ne consulte pas ce flux.
 npm ci
 npm run build
 
-$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw "C:\Users\Moufle\.tauri\updater-keys\questplanner.key"
+$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw "$env:USERPROFILE\.tauri\updater-keys\questplanner.key"
 npm run tauri -- build
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY
 
@@ -43,7 +43,7 @@ Pour une réinstallation silencieuse locale de l’installateur NSIS, utiliser
 `/S /currentuser`.
 
 
-Le package partagé est épinglé à la révision de revue 092485a5a610c41fcaf20c19daba1cf51f44d499. Pour conserver DofusCompanionUI privé, configure le secret Actions DOFUSCOMPANION_UI_READ_TOKEN avec seulement Contents: Read sur ce dépôt.
+Le package partagé est épinglé à la révision de revue 092485a5a610c41fcaf20c19daba1cf51f44d499. Si DofusCompanionUI reste privé, configure le secret Actions DOFUSCOMPANION_UI_READ_TOKEN avec seulement Contents: Read sur ce dépôt; si le dépôt est public, ce secret est inutile.
 
 ## Données
 
@@ -53,3 +53,11 @@ les verrous de synchronisation et l’installation/mise à jour des applications
 Les données de quêtes, succès, exclusions, préférences et progression restent
 propres à QuestPlanner. L’import des quêtes demeure en attente d’un registre de
 source de vérité par quête.
+
+## GitHub Actions
+
+La release Windows est publiée automatiquement lorsqu’un tag `v0.1.20` est poussé.
+Le workflow exige un secret Actions `TAURI_SIGNING_PRIVATE_KEY` propre à ce dépôt
+et accepte le secret facultatif `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` si la clé est
+protégée. Il publie l’installateur NSIS signé et `latest.json` pour DofusCompanion. Le build
+CI de vérification produit séparément un installateur non signé, sans clé privée.
