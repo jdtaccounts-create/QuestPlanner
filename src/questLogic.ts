@@ -1,41 +1,15 @@
 import {
-  loadCachedImageIds,
-  loadCharacteristicIconFiles,
-  loadFailedCachedImages,
-  loadSharedJson,
+  LEGACY_COMMON_METADATA_KEYS,
   loadSharedCatalog,
   loadStoredQuestPlannerData,
   saveStoredQuestPlannerData,
-  type FailedCachedImage,
 } from './questStorage'
 
 export const CATEGORIES = ['Equipement', 'Consommable', 'Ressource'] as const
 const API_URL = 'https://api.dofusdb.fr'
-const PAGE_CONCURRENCY = 8
 const REQUEST_TIMEOUT_MS = 8_000
-const ESTIMATED_JSON_COMPRESSION_RATIO = 0.16
-const FAILED_IMAGE_RETRY_MS = 24 * 60 * 60 * 1000
-const TRANSIENT_FAILED_IMAGE_RETRY_MS = 15 * 60 * 1000
-const CHARACTERISTIC_ICON_ALIASES: Record<string, string> = {
-  tx_lifePoints: 'tx_health.png',
-  tx_strengthRes: 'tx_res_strength.png',
-  tx_intelligenceRes: 'tx_res_intelligence.png',
-  tx_chanceRes: 'tx_res_chance.png',
-  tx_agilityRes: 'tx_res_agility.png',
-  tx_neutralRes: 'tx_res_neutre.png',
-}
 
 export type ItemCategory = (typeof CATEGORIES)[number]
-
-export type QuestSyncEndpoint = 'questCategories' | 'achievements' | 'items' | 'recipes' | 'itemSets' | 'characteristics' | 'quests'
-
-export type QuestSyncProgressEvent =
-  | { kind: 'endpoint'; endpoint: QuestSyncEndpoint; label: string; done: number; total: number; bytesDone: number }
-  | { kind: 'images'; done: number; total: number; bytesDone: number; bytesTotal?: number }
-  | { kind: 'statIcons'; done: number; total: number; bytesDone: number; bytesTotal?: number }
-  | { kind: 'message'; message: string }
-
-export type QuestSyncProgress = (event: QuestSyncProgressEvent | string) => void
 
 export interface CachedQuest {
   id: number
@@ -307,23 +281,13 @@ interface SharedCatalogData {
 }
 
 export interface DatabaseStatus {
-  needsSync: boolean
+  needsReview: boolean
   remoteQuestTotal: number
   localQuestTotal: number
   remoteAchievementTotal: number
   localAchievementTotal: number
   remoteQuestCategoryTotal: number
   localQuestCategoryTotal: number
-  remoteItemTotal: number
-  localItemTotal: number
-  remoteRecipeTotal: number
-  localRecipeTotal: number
-  remoteItemSetTotal: number
-  localItemSetTotal: number
-  remoteCharacteristicTotal: number
-  localCharacteristicTotal: number
-  missingImageGroups: number
-  missingCharacteristicIcons: number
   missingLabels: string[]
 }
 
@@ -336,8 +300,6 @@ const EXCLUDED_LEGACY_RAW_TYPES = new Set([
   'Mutation',
   'Suiveur',
 ])
-let bundledItemsCache: Record<string, CachedItem> | null = null
-
 export const ACHIEVEMENT_CHOICE_RULES: Record<number, AchievementChoiceRule> = {
   558: {
     achievementId: 558,
@@ -995,9 +957,17 @@ function normalizeSharedItems(items: Record<string, CachedItem> | undefined): Re
   }))
 }
 
+function isCompleteSharedCatalog(shared: SharedCatalogData | null): boolean {
+  return Boolean(
+    shared?.metadata?.shared_sync_state === 'complete'
+    && Object.keys(shared.items || {}).length > 0
+    && Object.keys(shared.recipes || {}).length > 0,
+  )
+}
+
 function applySharedCatalog(data: QuestPlannerData, shared: SharedCatalogData | null): QuestPlannerData {
   const items = normalizeSharedItems(shared?.items)
-  if (shared?.metadata?.shared_sync_state !== 'complete' || !items || !shared?.recipes || !Object.keys(shared.recipes).length) return {
+  if (!isCompleteSharedCatalog(shared) || !items || !shared?.recipes) return {
     ...data,
     items: {},
     recipes: {},
@@ -1026,6 +996,30 @@ function applySharedCatalog(data: QuestPlannerData, shared: SharedCatalogData | 
   }
 }
 
+export function hasSharedCatalog(data: QuestPlannerData | null | undefined): data is QuestPlannerData {
+  return Boolean(
+    data
+    && data.metadata?.shared_sync_state === 'complete'
+    && Object.keys(data.items || {}).length > 0
+    && Object.keys(data.recipes || {}).length > 0,
+  )
+}
+
+export async function isSharedCatalogAvailable(): Promise<boolean> {
+  const shared = await loadSharedCatalog<SharedCatalogData>().catch(() => null)
+  return isCompleteSharedCatalog(shared)
+}
+
+function hasLegacySharedData(data: QuestPlannerData | null): boolean {
+  return Boolean(
+    data
+    && (Object.keys(data.items || {}).length > 0
+      || Object.keys(data.recipes || {}).length > 0
+      || Object.keys(data.itemSets || {}).length > 0
+      || LEGACY_COMMON_METADATA_KEYS.some((key) => key in (data.metadata || {}))),
+  )
+}
+
 export async function loadQuestPlannerData(): Promise<QuestPlannerData> {
   const stored = await loadStoredQuestPlannerData().catch(() => null)
   const sharedCatalog = await loadSharedCatalog<SharedCatalogData>().catch(() => null)
@@ -1033,8 +1027,7 @@ export async function loadQuestPlannerData(): Promise<QuestPlannerData> {
   if (stored) {
     try {
       const bundledMetadata = await fetch('/data/metadata.json').then((response) => response.json())
-      const normalizedStored = stripBundledImagePaths(stored)
-      const storedWithAchievements = applySharedCatalog({ ...normalizedStored.data, achievements: stored.achievements || {}, ...sortMetadata }, sharedCatalog)
+      const storedWithAchievements = applySharedCatalog({ ...stored, achievements: stored.achievements || {}, ...sortMetadata }, sharedCatalog)
       const storedWasSynced = Boolean(storedWithAchievements.metadata?.last_sync)
       const bundledIsNewer =
         Number(bundledMetadata.quest_need_schema_version || 0) > Number(storedWithAchievements.metadata?.quest_need_schema_version || 0)
@@ -1045,7 +1038,9 @@ export async function loadQuestPlannerData(): Promise<QuestPlannerData> {
         ))
 
       if (!bundledIsNewer) {
-        if (normalizedStored.changed) void saveStoredQuestPlannerData(storedWithAchievements).catch(() => {})
+        if (hasSharedCatalog(storedWithAchievements) && hasLegacySharedData(stored)) {
+          void saveStoredQuestPlannerData(storedWithAchievements).catch(() => {})
+        }
         return storedWithAchievements
       }
 
@@ -1075,7 +1070,7 @@ export async function loadQuestPlannerData(): Promise<QuestPlannerData> {
           },
           ...sortMetadata,
         }
-        await saveStoredQuestPlannerData(merged).catch(() => {})
+        if (hasSharedCatalog(merged)) await saveStoredQuestPlannerData(merged).catch(() => {})
         return merged
       }
     } catch {
@@ -1112,7 +1107,9 @@ export async function loadQuestPlannerData(): Promise<QuestPlannerData> {
     },
     ...sortMetadata,
   }).data
-  return applySharedCatalog(bundled, sharedCatalog)
+  const data = applySharedCatalog(bundled, sharedCatalog)
+  if (hasSharedCatalog(data)) void saveStoredQuestPlannerData(data).catch(() => {})
+  return data
 }
 
 function optionCategory(items: AlternativeItemLine[]): ItemCategory {
@@ -1181,270 +1178,19 @@ function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
-function isRemoteImage(path: string | undefined): boolean {
-  return /^https?:\/\//.test(path || '')
-}
-
-function itemImageSource(item: CachedItem): string {
-  if (isRemoteImage(item.image_url)) return item.image_url || ''
-  return isRemoteImage(item.image_path) ? item.image_path || '' : ''
-}
-
-export function groupMissingImages(data: QuestPlannerData, cachedIds: ReadonlySet<number>): Array<[string, CachedItem[]]> {
-  const missingBySource = Object.values(data.items || {}).reduce((groups, item) => {
-    const source = itemImageSource(item)
-    if (!source || cachedIds.has(item.id)) return groups
-    const group = groups.get(source) || []
-    group.push(item)
-    groups.set(source, group)
-    return groups
-  }, new Map<string, CachedItem[]>())
-  return [...missingBySource.entries()]
-}
-
-function failedImageRetryMs(row: FailedCachedImage): number {
-  return /failed to fetch|timeout|network|abort/i.test(row.reason || '')
-    ? TRANSIENT_FAILED_IMAGE_RETRY_MS
-    : FAILED_IMAGE_RETRY_MS
-}
-
-function isRecentFailedImage(row: FailedCachedImage, now = Date.now()): boolean {
-  return now - Date.parse(row.failedAt) < failedImageRetryMs(row)
-}
-
-function recentFailedImageIds(rows: FailedCachedImage[] | null, now = Date.now()): Set<number> {
-  return new Set((rows || [])
-    .filter((row) => isRecentFailedImage(row, now))
-    .map((row) => row.itemId))
-}
-
-function estimatedCompressedJsonBytes(text: string, fallbackBytes?: number | null): number {
-  const knownBytes = Number(fallbackBytes || 0)
-  if (knownBytes > 0) return knownBytes
-  return Math.max(1, Math.round(new Blob([text]).size * ESTIMATED_JSON_COMPRESSION_RATIO))
-}
-
-async function apiGetPayload(path: string, params: Record<string, string | number> = {}): Promise<{ data: any; bytes: number }> {
+async function apiGet(path: string, params: Record<string, string | number> = {}): Promise<any> {
   const url = new URL(`${API_URL}${path}`)
   Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, String(value)))
 
   if (isTauriRuntime()) {
     const { invoke } = await import('@tauri-apps/api/core')
     const text = await invoke<string>('http_get', { url: url.toString() })
-    return { data: JSON.parse(text), bytes: estimatedCompressedJsonBytes(text) }
+    return JSON.parse(text)
   }
 
   const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
   if (!response.ok) throw new Error(`DofusDB ${response.status} ${response.statusText}`)
-  const text = await response.text()
-  const headerBytes = Number(response.headers.get('content-length') || 0)
-  const timingEntries = performance
-    .getEntriesByName(url.toString())
-    .filter((entry): entry is PerformanceResourceTiming => 'encodedBodySize' in entry)
-  const timingBytes = timingEntries.length ? timingEntries[timingEntries.length - 1].encodedBodySize : 0
-  return { data: JSON.parse(text), bytes: estimatedCompressedJsonBytes(text, headerBytes || timingBytes || 0) }
-}
-
-async function apiGet(path: string, params: Record<string, string | number> = {}): Promise<any> {
-  return (await apiGetPayload(path, params)).data
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length)
-  let cursor = 0
-
-  async function runNext(): Promise<void> {
-    const index = cursor
-    cursor += 1
-    if (index >= items.length) return
-    results[index] = await worker(items[index], index)
-    await runNext()
-  }
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, () => runNext()),
-  )
-
-  return results
-}
-
-async function fetchPaginated(
-  path: string,
-  limit: number,
-  endpoint: QuestSyncEndpoint,
-  label: string,
-  progress?: QuestSyncProgress,
-): Promise<any[]> {
-  const firstPayload = await apiGetPayload(path, { $limit: limit, $skip: 0 })
-  const firstPage = firstPayload.data
-  const total = Number(firstPage.total || 0)
-  const pageLimit = Number(firstPage.limit || limit)
-  const rows = [...(firstPage.data || [])]
-  let bytesDone = firstPayload.bytes
-  progress?.({ kind: 'endpoint', endpoint, label, done: Math.min(rows.length, total), total, bytesDone })
-
-  if (rows.length >= total || !rows.length) return rows
-
-  const skips = []
-  for (let skip = pageLimit; skip < total; skip += pageLimit) {
-    skips.push(skip)
-  }
-
-  await mapWithConcurrency(skips, PAGE_CONCURRENCY, async (skip) => {
-    const payload = await apiGetPayload(path, { $limit: limit, $skip: skip })
-    const page = payload.data
-    const data = page.data || []
-    rows.push(...data)
-    bytesDone += payload.bytes
-    progress?.({ kind: 'endpoint', endpoint, label, done: Math.min(rows.length, total), total, bytesDone })
-    return data.length
-  })
-
-  return rows
-}
-
-function rawLocaleValue(raw: any, key: string, fallback: string): string {
-  return raw?.[key]?.fr || raw?.[key]?.en || fallback
-}
-
-function itemNeedsRepair(item: CachedItem | undefined, itemId: number): boolean {
-  return !item || !item.name || item.name === `Item ${itemId}` || (!item.raw_type && !item.category)
-}
-
-async function loadBundledItems(): Promise<Record<string, CachedItem>> {
-  if (bundledItemsCache) return bundledItemsCache
-  bundledItemsCache = {}
-  return bundledItemsCache || {}
-}
-
-async function fetchItemById(itemId: number): Promise<CachedItem | null> {
-  try {
-    const byQuery = await apiGet('/items', { id: itemId })
-    const rawItem = Array.isArray(byQuery?.data) ? byQuery.data[0] : null
-    const normalized = normalizeApiItem(rawItem)
-    if (normalized) return normalized
-  } catch {
-    // DofusDB has exposed both query and direct item endpoint shapes.
-  }
-
-  try {
-    return normalizeApiItem(await apiGet(`/items/${itemId}`))
-  } catch {
-    return null
-  }
-}
-
-export async function ensureItems(
-  data: QuestPlannerData,
-  itemIds: Iterable<number>,
-  progress?: (message: string) => void,
-): Promise<boolean> {
-  const uniqueIds = Array.from(new Set(Array.from(itemIds).map(Number).filter(Number.isFinite)))
-  const missingIds = uniqueIds.filter((itemId) => itemNeedsRepair(data.items[String(itemId)], itemId))
-  if (!missingIds.length) return false
-
-  let changed = false
-  const bundledItems = await loadBundledItems()
-
-  for (const itemId of missingIds) {
-    const bundled = bundledItems[String(itemId)]
-    if (bundled && !itemNeedsRepair(bundled, itemId)) {
-      data.items[String(itemId)] = {
-        ...bundled,
-        image_path: bundled.image_path?.startsWith('http') ? bundled.image_path : '',
-      }
-      changed = true
-    }
-  }
-
-  const stillMissing = missingIds.filter((itemId) => itemNeedsRepair(data.items[String(itemId)], itemId))
-  for (const [index, itemId] of stillMissing.entries()) {
-    progress?.(`Récupération item ${index + 1}/${stillMissing.length} : ${itemId}`)
-    const item = await fetchItemById(itemId)
-    if (item && !itemNeedsRepair(item, itemId)) {
-      data.items[String(itemId)] = item
-      changed = true
-    }
-  }
-
-  if (changed) {
-    data.metadata = {
-      ...data.metadata,
-      item_total: Object.keys(data.items).length,
-      last_item_repair: new Date().toISOString(),
-    }
-    await saveStoredQuestPlannerData(data)
-  }
-
-  return changed
-}
-
-function extractItemTypeId(rawItem: any): number | null {
-  const typeId = rawItem?.typeId ?? rawItem?.type?.id
-  const normalized = Number(typeId)
-  return Number.isFinite(normalized) ? normalized : null
-}
-
-function extractItemTypeName(rawItem: any, locale: 'fr' | 'en'): string {
-  return rawItem?.type?.name?.[locale] || ''
-}
-
-function extractItemTypeCategoryId(rawItem: any): number | null {
-  const categoryId = Number(rawItem?.type?.categoryId)
-  return Number.isFinite(categoryId) ? categoryId : null
-}
-
-function extractRawType(rawItem: any): string {
-  return rawItem?.type?.superType?.name?.fr || rawItem?.type?.name?.fr || 'Equipement'
-}
-
-function normalizeApiItem(rawItem: any): CachedItem | null {
-  const id = rawItem?.id
-  if (id == null) return null
-  const name = rawLocaleValue(rawItem, 'name', `Item ${id}`)
-  const imageUrl = rawItem.img || rawItem.image || ''
-  const rawType = extractRawType(rawItem)
-  const typeName = extractItemTypeName(rawItem, 'fr')
-
-  return {
-    id: Number(id),
-    name,
-    level: Number.isFinite(Number(rawItem.level)) ? Number(rawItem.level) : null,
-    raw_type: rawType,
-    category: normalizeItemCategory(rawType, typeName),
-    type_id: extractItemTypeId(rawItem),
-    type_name: typeName,
-    item_type_category_id: extractItemTypeCategoryId(rawItem),
-    item_set_id: Number.isFinite(Number(rawItem.itemSetId)) ? Number(rawItem.itemSetId) : null,
-    slot_positions: Array.isArray(rawItem.type?.superType?.positions) ? rawItem.type.superType.positions.map(Number).filter(Number.isFinite) : [],
-    effects: normalizeEffects(rawItem.effects),
-    possible_effects: Array.isArray(rawItem.possibleEffects) ? rawItem.possibleEffects : [],
-    criterions: rawItem.criterions || '',
-    quests_that_use: (rawItem.questsThatUse || []).map(Number),
-    quests_that_reward: (rawItem.questsThatReward || []).map(Number),
-    image_url: imageUrl,
-    image_path: '',
-  }
-}
-
-function normalizeEffects(rows: any[]): ItemEffect[] {
-  return (Array.isArray(rows) ? rows : []).map((effect) => ({
-    from: Number(effect.from || 0),
-    to: Number(effect.to || 0),
-    characteristic: Number(effect.characteristic ?? -1),
-    category: Number(effect.category ?? -1),
-    elementId: Number(effect.elementId ?? -1),
-    effectId: Number(effect.effectId ?? -1),
-  }))
-}
-
-function characteristicIconFile(asset: string): string | null {
-  if (!asset) return null
-  return CHARACTERISTIC_ICON_ALIASES[asset] || `${asset}.png`
+  return response.json()
 }
 
 function idsChecksum(ids: Iterable<string>): string {
@@ -1457,71 +1203,12 @@ function idsChecksum(ids: Iterable<string>): string {
   return String(hash >>> 0)
 }
 
-async function endpointInfo(path: string): Promise<{ total: number; latestUpdatedAt: string }> {
-  const page = await apiGet(path, { $limit: 1, $skip: 0, '$sort[updatedAt]': -1 })
-  return {
-    total: Number(page.total || 0),
-    latestUpdatedAt: String(page.data?.[0]?.updatedAt || ''),
-  }
-}
-
-function localRemoteMetadata(data: QuestPlannerData, sharedCatalog: SharedCatalogData | null, endpoint: 'items' | 'recipes' | 'itemSets' | 'characteristics'): { total: number; latestUpdatedAt: string } {
-  if (data.metadata?.shared_sync_state === 'bootstrap' || sharedCatalog?.metadata?.shared_sync_state === 'bootstrap') {
-    return { total: 0, latestUpdatedAt: '' }
-  }
-  const remote = (data.metadata?.remote || sharedCatalog?.metadata?.remote) as Record<string, { total?: number; latestUpdatedAt?: string }> | undefined
-  const totalKeys = {
-    items: 'dofusdb_item_total',
-    recipes: 'dofusdb_recipe_total',
-    itemSets: 'dofusdb_item_set_total',
-    characteristics: 'dofusdb_characteristic_total',
-  }
-  const sharedTotalKeys = {
-    items: 'item_total',
-    recipes: 'recipe_total',
-    itemSets: 'item_set_total',
-    characteristics: 'characteristic_total',
-  }
-  const fallbackTotals = {
-    items: Object.keys(data.items || sharedCatalog?.items || {}).length,
-    recipes: Object.keys(data.recipes || sharedCatalog?.recipes || {}).length,
-    itemSets: Object.keys(data.itemSets || sharedCatalog?.itemSets || {}).length,
-    characteristics: Number(data.metadata?.characteristic_total || sharedCatalog?.metadata?.characteristic_total || 0),
-  }
-  return {
-    total: Number(remote?.[endpoint]?.total || data.metadata?.[totalKeys[endpoint]] || sharedCatalog?.metadata?.[sharedTotalKeys[endpoint]] || 0) || fallbackTotals[endpoint],
-    latestUpdatedAt: String(remote?.[endpoint]?.latestUpdatedAt || ''),
-  }
-}
-
-async function missingCharacteristicIconFiles(): Promise<string[]> {
-  const rawCharacteristics = await fetchPaginated('/characteristics', 150, 'characteristics', 'Stats')
-  const required = [...new Set(rawCharacteristics
-    .map((row) => characteristicIconFile(String(row.asset || '')))
-    .filter((file): file is string => Boolean(file)))]
-  const existing = new Set(await loadCharacteristicIconFiles())
-  const manifest = await loadSharedJson<Array<{ file?: string; missing?: boolean }>>('characteristic-icons').catch(() => null)
-  const knownMissing = new Set((manifest || [])
-    .filter((row) => row.missing && row.file)
-    .map((row) => row.file!))
-  return required.filter((file) => !existing.has(file) && !knownMissing.has(file))
-}
-
 export async function checkQuestPlannerDataStatus(data: QuestPlannerData): Promise<DatabaseStatus> {
-  const [questPage, achievementPage, categoryPage, itemPage, recipePage, itemSetPage, characteristicPage] = await Promise.all([
+  const [questPage, achievementPage, categoryPage] = await Promise.all([
     apiGet('/quests', { $limit: 1, $skip: 0 }),
     apiGet('/achievements', { $limit: 1, $skip: 0 }),
     apiGet('/quest-categories', { $limit: 1, $skip: 0 }),
-    endpointInfo('/items'),
-    endpointInfo('/recipes'),
-    endpointInfo('/item-sets'),
-    endpointInfo('/characteristics'),
   ])
-  const sharedCatalog = await loadSharedCatalog<SharedCatalogData>().catch(() => null)
-  const localItems = localRemoteMetadata(data, sharedCatalog, 'items')
-  const localRecipes = localRemoteMetadata(data, sharedCatalog, 'recipes')
-  const localItemSets = localRemoteMetadata(data, sharedCatalog, 'itemSets')
-  const localCharacteristics = localRemoteMetadata(data, sharedCatalog, 'characteristics')
 
   const status = {
     remoteQuestTotal: Number(questPage.total || 0),
@@ -1530,33 +1217,11 @@ export async function checkQuestPlannerDataStatus(data: QuestPlannerData): Promi
     localAchievementTotal: Object.keys(data.achievements || {}).length,
     remoteQuestCategoryTotal: Number(categoryPage.total || 0),
     localQuestCategoryTotal: Object.keys(data.categories).length,
-    remoteItemTotal: itemPage.total,
-    localItemTotal: localItems.total,
-    remoteRecipeTotal: recipePage.total,
-    localRecipeTotal: localRecipes.total,
-    remoteItemSetTotal: itemSetPage.total,
-    localItemSetTotal: localItemSets.total,
-    remoteCharacteristicTotal: characteristicPage.total,
-    localCharacteristicTotal: localCharacteristics.total,
   }
+  const missingLabels: string[] = []
+  if (status.remoteQuestTotal !== status.localQuestTotal) missingLabels.push('quêtes')
+  if (status.remoteAchievementTotal !== status.localAchievementTotal) missingLabels.push('succès')
+  if (status.remoteQuestCategoryTotal !== status.localQuestCategoryTotal) missingLabels.push('catégories')
 
-  const missingLabels = []
-  if (status.remoteItemTotal !== status.localItemTotal || (itemPage.latestUpdatedAt && itemPage.latestUpdatedAt !== localItems.latestUpdatedAt)) missingLabels.push('items')
-  if (status.remoteRecipeTotal !== status.localRecipeTotal || (recipePage.latestUpdatedAt && recipePage.latestUpdatedAt !== localRecipes.latestUpdatedAt)) missingLabels.push('recettes')
-  if (status.remoteItemSetTotal !== status.localItemSetTotal || (itemSetPage.latestUpdatedAt && itemSetPage.latestUpdatedAt !== localItemSets.latestUpdatedAt)) missingLabels.push('panoplies')
-  if (status.remoteCharacteristicTotal !== status.localCharacteristicTotal || (characteristicPage.latestUpdatedAt && characteristicPage.latestUpdatedAt !== localCharacteristics.latestUpdatedAt)) missingLabels.push('caractéristiques')
-  const cachedIds = new Set(await loadCachedImageIds())
-  const ignoredImageIds = recentFailedImageIds(await loadFailedCachedImages())
-  const missingImageGroups = groupMissingImages(data, new Set([...cachedIds, ...ignoredImageIds])).length
-  if (missingImageGroups > 0) missingLabels.push('images')
-  const missingCharacteristicIcons = await missingCharacteristicIconFiles().then((rows) => rows.length)
-  if (missingCharacteristicIcons > 0) missingLabels.push('icônes de stats')
-
-  return {
-    ...status,
-    missingImageGroups,
-    missingCharacteristicIcons,
-    missingLabels,
-    needsSync: missingLabels.length > 0,
-  }
+  return { ...status, missingLabels, needsReview: missingLabels.length > 0 }
 }

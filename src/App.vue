@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   achievementChoiceRulesFor,
-  alternativeGroupItemIds,
   buildAlternativeGroups,
   buildBaseEntries,
   buildCraftPlan,
   CATEGORIES,
   checkQuestPlannerDataStatus,
-  ensureItems,
   expandAchievementToQuests,
+  hasSharedCatalog,
+  isSharedCatalogAvailable,
   loadQuestPlannerData,
   parseClipboardQuests,
   searchQuestsAndCategories,
@@ -23,39 +23,23 @@ import {
   type ItemEntry,
   type QuestInfo,
   type QuestPlannerData,
-  type QuestSyncProgressEvent,
   type SearchResult,
 } from './questLogic'
 import { allocateOwned, setCraftLineAllocation, type OwnedQuantities } from './possession'
 import { compareItemIds } from './resourceSort'
+import { DcAction, DcField, DcFrostOverlay, DcFrostPanel, DcScrollArea } from '@dofus-companion/ui'
+import { DcCheckControl, DcItemAction } from '@dofus-companion/ui/experimental'
 import {
-  acquireSharedSyncLock,
-  heartbeatSharedSyncLock,
   loadCachedImagesForIds,
   readSharedSyncLock,
-  releaseSharedSyncLock,
   type SharedSyncLock,
 } from './questStorage'
 
-type AppUpdate = {
-  currentVersion: string
-  version: string
-  date?: string
-  body?: string
-  downloadAndInstall: (onEvent?: (event: DownloadEvent) => void) => Promise<void>
-}
-type DownloadEvent = {
-  event: 'Started' | 'Progress' | 'Finished'
-  data?: {
-    contentLength?: number
-    chunkLength?: number
-  }
-}
-
 const data = ref<QuestPlannerData | null>(null)
 const loading = ref(true)
-const syncing = ref(false)
 const status = ref('Chargement des données locales...')
+const waitingForCatalog = ref(true)
+const sharedCatalogMessage = ref('Vérification de la base commune...')
 const themeMode = ref<'dark' | 'light'>('dark')
 const questQuery = ref('')
 const questSearchOpen = ref(false)
@@ -73,118 +57,19 @@ const craftPlan = ref<CraftPlan | null>(null)
 const craftCheckedKeys = ref<Set<string>>(new Set())
 const craftOpen = ref(false)
 const choiceOpen = ref(false)
-const appUpdate = shallowRef<AppUpdate | null>(null)
 const cachedImageUrls = ref<Map<number, string>>(new Map())
-const showAppUpdatePrompt = ref(false)
-const checkingAppUpdate = ref(false)
-const installingAppUpdate = ref(false)
-const appUpdateProgress = ref('')
 let autoComputeTimer: number | undefined
+let sharedCatalogPollTimer: number | undefined
 let overflowUpdateFrame: number | undefined
 let wheelQuantityLockUntil = 0
+let catalogCheckRunning = false
 const WHEEL_QUANTITY_LOCK_MS = 650
 const quantityFormatter = new Intl.NumberFormat('fr-FR')
-const byteFormatter = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 1 })
-const FORCE_FULL_SYNC_KEY = 'questplanner-force-full-sync'
-const FORCE_FULL_SYNC_PARAM = 'forceFullSync'
-const EXTERNAL_SYNC_IDLE_CONFIRM_MS = 3500
-const ESTIMATED_IMAGE_BYTES = 40 * 1024
-
-type SyncTaskKey = 'items' | 'recipes' | 'itemSets' | 'characteristics' | 'images' | 'statIcons'
-
-interface SyncTaskState {
-  key: SyncTaskKey
-  label: string
-  done: number
-  total: number
-  bytesDone: number
-  bytesTotal?: number
-}
-
-const syncTaskOrder: SyncTaskKey[] = ['items', 'recipes', 'itemSets', 'characteristics', 'images', 'statIcons']
-const syncTaskLabels: Record<SyncTaskKey, string> = {
-  items: 'Items',
-  recipes: 'Recettes',
-  itemSets: 'Panoplies',
-  characteristics: 'Stats',
-  images: 'Images',
-  statIcons: 'Icônes stats',
-}
-
-function createSyncTasks(): Record<SyncTaskKey, SyncTaskState> {
-  return Object.fromEntries(syncTaskOrder.map((key) => [key, {
-    key,
-    label: syncTaskLabels[key],
-    done: 0,
-    total: 0,
-    bytesDone: 0,
-  }])) as Record<SyncTaskKey, SyncTaskState>
-}
-
-const syncVisible = ref(false)
-const syncExternalWait = ref(false)
-const syncPhase = ref('Vérification des données DofusDB...')
-const syncStartedAt = ref(Date.now())
-const syncUpdatedAt = ref(Date.now())
-const syncMeasuredSpeed = ref(0)
-const syncTasks = ref<Record<SyncTaskKey, SyncTaskState>>(createSyncTasks())
-let syncSpeedSamples: Array<{ at: number; bytesDone: number }> = []
-let syncHideTimer: number | undefined
 
 const questCount = computed(() => Object.keys(data.value?.quests || {}).length)
 const achievementCount = computed(() => Object.keys(data.value?.achievements || {}).length)
 const itemCount = computed(() => Object.keys(data.value?.items || {}).length)
 const recipeCount = computed(() => Object.keys(data.value?.recipes || {}).length)
-const syncRows = computed(() => {
-  const rows = syncTaskOrder.map((key) => syncTasks.value[key])
-  return syncVisible.value ? rows : rows.filter((task) => task.total > 0 || task.done > 0)
-})
-const syncTotals = computed(() => {
-  const rows = syncRows.value
-  const estimatedBytesTotal = rows.reduce((total, task) => total + estimatedTaskBytesTotal(task), 0)
-  return {
-    done: rows.reduce((total, task) => total + task.done, 0),
-    total: rows.reduce((total, task) => total + task.total, 0),
-    bytesDone: rows.reduce((total, task) => total + task.bytesDone, 0),
-    estimatedBytesTotal,
-  }
-})
-const syncPercent = computed(() => {
-  const countPercent = syncTotals.value.total > 0
-    ? Math.min(100, Math.round((syncTotals.value.done / syncTotals.value.total) * 100))
-    : 0
-  if (syncTotals.value.estimatedBytesTotal > 0) {
-    const bytePercent = Math.min(100, Math.round((syncTotals.value.bytesDone / syncTotals.value.estimatedBytesTotal) * 100))
-    return Math.max(bytePercent, countPercent)
-  }
-  return countPercent
-})
-const syncEta = computed(() => {
-  syncUpdatedAt.value
-  if (syncTotals.value.total > 0 && syncTotals.value.done >= syncTotals.value.total) return ''
-  const speed = syncMeasuredSpeed.value
-  const remainingBytes = Math.max(0, syncTotals.value.estimatedBytesTotal - syncTotals.value.bytesDone)
-  if (speed > 0 && remainingBytes > 0) return formatDuration(remainingBytes / speed)
-  const { done, total } = syncTotals.value
-  if (!done || !total || done >= total) return ''
-  const elapsedSeconds = Math.max(1, (Date.now() - syncStartedAt.value) / 1000)
-  return formatDuration((elapsedSeconds / done) * (total - done))
-})
-const syncDownloadDetails = computed(() => {
-  const bytesDone = syncTotals.value.bytesDone
-  const estimatedTotal = syncTotals.value.estimatedBytesTotal
-  const allProcessed = syncTotals.value.total > 0 && syncTotals.value.done >= syncTotals.value.total
-  const remaining = Math.max(0, estimatedTotal - bytesDone)
-  const totalText = estimatedTotal
-    ? `${allProcessed || estimatedTotal <= bytesDone ? '' : '~'}${formatBytes(Math.max(estimatedTotal, bytesDone))}`
-    : 'en estimation'
-  return [
-    { label: 'Total', value: totalText },
-    { label: 'Restant', value: allProcessed ? '0 o' : (estimatedTotal ? `~${formatBytes(remaining)}` : 'en estimation') },
-    { label: 'Vitesse', value: syncMeasuredSpeed.value > 0 ? `${formatBytes(syncMeasuredSpeed.value)}/s` : 'en estimation' },
-    { label: 'Temps restant', value: syncEta.value ? `~${syncEta.value}` : (allProcessed ? '0 s' : 'en estimation') },
-  ]
-})
 
 const searchResults = computed(() => {
   if (!data.value) return []
@@ -194,7 +79,6 @@ const showSearchResults = computed(() => questSearchOpen.value && questQuery.val
 
 const selectedQuestIds = computed(() => new Set(selectedQuests.value.map((quest) => quest.questId)))
 const activeChoiceRule = computed(() => pendingChoiceRules.value.find((rule) => !pendingChoiceValues.value[rule.achievementId]) || null)
-const questSidebarWidth = '430px'
 
 const displayedEntries = computed(() => mergeItemEntries([...currentEntries.value, ...selectedAlternativeEntries()]))
 
@@ -346,93 +230,6 @@ async function openDofusDb(kind: 'object' | 'quest' | 'achievement', id: number)
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
-async function checkAppUpdate(): Promise<void> {
-  if (!isTauriRuntime() || checkingAppUpdate.value || installingAppUpdate.value) return
-  checkingAppUpdate.value = true
-  appUpdateProgress.value = ''
-  try {
-    const { check } = await import('@tauri-apps/plugin-updater')
-    const update = await check()
-    if (update) {
-      appUpdate.value = update
-      showAppUpdatePrompt.value = true
-      status.value = `Mise à jour ${update.version} requise`
-      checkingAppUpdate.value = false
-      await installAppUpdate()
-      return
-    }
-    appUpdate.value = null
-    showAppUpdatePrompt.value = false
-  } catch (error) {
-    status.value = `Vérification maj impossible : ${String(error)}`
-  } finally {
-    checkingAppUpdate.value = false
-  }
-}
-
-async function acquireAppUpdateLock(): Promise<() => void> {
-  let heartbeatTimer: number | undefined
-  while (true) {
-    try {
-      const lockStatus = await acquireSharedSyncLock('QuestPlanner', 'app-update')
-      if (lockStatus.acquired) {
-        heartbeatTimer = window.setInterval(() => {
-          void heartbeatSharedSyncLock('QuestPlanner', 'app-update').catch(() => {})
-        }, 1000)
-        return () => {
-          if (heartbeatTimer) window.clearInterval(heartbeatTimer)
-          void releaseSharedSyncLock().catch(() => {})
-        }
-      }
-      const owner = lockStatus.lock?.app || 'Une autre app'
-      appUpdateProgress.value = `${owner} termine une opération commune. QuestPlanner attend son tour...`
-      await sleep(1500)
-    } catch {
-      // If the shared lock is unavailable, keep the updater usable.
-      return () => {}
-    }
-  }
-}
-
-async function installAppUpdate(): Promise<void> {
-  if (installingAppUpdate.value) return
-  if (!appUpdate.value) return
-  installingAppUpdate.value = true
-  showAppUpdatePrompt.value = true
-  appUpdateProgress.value = 'Préparation de la mise à jour...'
-  let downloaded = 0
-  let total: number | undefined
-  let releaseAppUpdateLock: (() => void) | null = null
-  try {
-    releaseAppUpdateLock = await acquireAppUpdateLock()
-    appUpdateProgress.value = 'Téléchargement de la mise à jour...'
-    await appUpdate.value.downloadAndInstall((event) => {
-      if (event.event === 'Started') {
-        downloaded = 0
-        total = event.data?.contentLength
-        appUpdateProgress.value = total ? `Téléchargement : 0/${Math.round(total / 1024 / 1024)} Mo` : 'Téléchargement...'
-      } else if (event.event === 'Progress') {
-        downloaded += event.data?.chunkLength || 0
-        appUpdateProgress.value = total
-          ? `Téléchargement : ${Math.min(100, Math.round((downloaded / total) * 100))}%`
-          : `Téléchargement : ${Math.round(downloaded / 1024 / 1024)} Mo`
-      } else {
-        appUpdateProgress.value = 'Installation terminée, redémarrage...'
-      }
-    })
-    releaseAppUpdateLock()
-    releaseAppUpdateLock = null
-    const { relaunch } = await import('@tauri-apps/plugin-process')
-    await relaunch()
-  } catch (error) {
-    appUpdateProgress.value = `Mise à jour impossible : ${String(error)}`
-    status.value = appUpdateProgress.value
-  } finally {
-    if (releaseAppUpdateLock) releaseAppUpdateLock()
-    installingAppUpdate.value = false
-  }
-}
-
 function setItemChecked(itemId: number, checked: boolean): void {
   const next = new Set(checkedItemIds.value)
   if (checked) next.add(itemId)
@@ -503,33 +300,6 @@ function categoryProgress(category: string): string {
 
 function formatQuantity(value: number): string {
   return quantityFormatter.format(Math.max(0, Math.floor(Number(value) || 0)))
-}
-
-function formatBytes(value: number): string {
-  const bytes = Math.max(0, Number(value) || 0)
-  if (bytes < 1024) return `${formatQuantity(bytes)} o`
-  const kilobytes = bytes / 1024
-  if (kilobytes < 1024) return `${byteFormatter.format(kilobytes)} Ko`
-  const megabytes = kilobytes / 1024
-  if (megabytes < 1024) return `${byteFormatter.format(megabytes)} Mo`
-  return `${byteFormatter.format(megabytes / 1024)} Go`
-}
-
-function formatDuration(seconds: number): string {
-  const rounded = Math.max(1, Math.round(seconds))
-  const minutes = Math.floor(rounded / 60)
-  const remainingSeconds = rounded % 60
-  if (!minutes) return `${remainingSeconds} s`
-  if (!remainingSeconds) return `${minutes} min`
-  return `${minutes} min ${remainingSeconds} s`
-}
-
-function estimatedTaskBytesTotal(task: SyncTaskState): number {
-  if (task.done > 0 && task.total > 0) {
-    const averageEstimate = (task.bytesDone / task.done) * task.total
-    return Math.max(task.bytesDone, task.bytesTotal || 0, averageEstimate)
-  }
-  return Math.max(task.bytesDone, task.bytesTotal || 0)
 }
 
 function quantityTotalWidth(category: string): string {
@@ -997,13 +767,6 @@ async function computeItems(): Promise<void> {
   }
   loading.value = true
   try {
-    const neededItemIds = [
-      ...selectedQuests.value.flatMap((quest) => quest.needItems),
-      ...alternativeGroupItemIds(selectedQuests.value),
-    ]
-    await ensureItems(data.value, neededItemIds, (message) => {
-      status.value = message
-    })
     currentEntries.value = buildBaseEntries(data.value, selectedQuests.value)
     currentAlternativeGroups.value = buildAlternativeGroups(data.value, selectedQuests.value)
     checkedItemIds.value = new Set()
@@ -1019,16 +782,6 @@ async function computeItems(): Promise<void> {
   } finally {
     loading.value = false
   }
-}
-
-function collectCraftPlanItemIds(plan: CraftPlan): number[] {
-  return [
-    ...plan.direct_crafts,
-    ...plan.sub_crafts,
-    ...plan.craft_resources,
-    ...plan.base_direct,
-    ...plan.excluded,
-  ].map((line) => line.item_id)
 }
 
 async function prepareCraftPlan(): Promise<void> {
@@ -1049,13 +802,6 @@ async function prepareCraftPlan(): Promise<void> {
   }
   loading.value = true
   try {
-    await ensureItems(data.value, craftEntries.map((entry) => entry.item_id), (message) => {
-      status.value = message
-    })
-    const firstPlan = buildCraftPlan(data.value, craftEntries)
-    await ensureItems(data.value, collectCraftPlanItemIds(firstPlan), (message) => {
-      status.value = message
-    })
     craftPlan.value = buildCraftPlan(data.value, craftEntries)
     craftCheckedKeys.value = new Set()
     craftOpen.value = true
@@ -1093,303 +839,87 @@ function craftRowState(line: CraftLine): { checked: boolean; covered: number; do
 }
 
 async function reloadData(): Promise<void> {
+  if (catalogCheckRunning) return
+  catalogCheckRunning = true
   loading.value = true
-  status.value = 'Chargement des données locales...'
+  status.value = 'Vérification de la base commune...'
   try {
-    data.value = await loadQuestPlannerData()
+    const lock = await readSharedSyncLock().catch(() => null)
+    if (lock) {
+      waitingForCatalog.value = true
+      sharedCatalogMessage.value = externalSyncMessage(lock)
+      status.value = sharedCatalogMessage.value
+      return
+    }
+
+    if (!await isSharedCatalogAvailable()) {
+      waitingForCatalog.value = true
+      sharedCatalogMessage.value = 'Base commune indisponible. Lance DofusCompanion et laisse sa première synchronisation se terminer.'
+      status.value = 'En attente de la base commune DofusCompanion...'
+      return
+    }
+
+    const loadedData = await loadQuestPlannerData()
+    if (!hasSharedCatalog(loadedData)) {
+      waitingForCatalog.value = true
+      sharedCatalogMessage.value = 'La base commune est incomplète. Lance DofusCompanion et laisse sa synchronisation se terminer.'
+      status.value = 'Base commune incomplète; données locales conservées.'
+      return
+    }
+
+    data.value = loadedData
+    if (sharedCatalogPollTimer) {
+      window.clearInterval(sharedCatalogPollTimer)
+      sharedCatalogPollTimer = undefined
+    }
+    waitingForCatalog.value = false
+    sharedCatalogMessage.value = ''
     await ensureVisibleCachedImageUrls()
-    status.value = `Données locales chargées : ${questCount.value} quêtes, ${achievementCount.value} succès, ${itemCount.value} items, ${recipeCount.value} recettes`
-    if (!isSmokeMode()) checkLocalDataStatus()
+    status.value = 'Données chargées : ' + formatQuantity(questCount.value) + ' quêtes, '
+      + formatQuantity(achievementCount.value) + ' succès, '
+      + formatQuantity(itemCount.value) + ' items, '
+      + formatQuantity(recipeCount.value) + ' recettes'
+    if (!isSmokeMode()) void checkLocalDataStatus()
   } catch (error) {
-    status.value = error instanceof Error ? error.message : 'Impossible de charger les données locales'
+    waitingForCatalog.value = true
+    sharedCatalogMessage.value = error instanceof Error ? error.message : 'Impossible de charger la base commune.'
+    status.value = 'Données communes indisponibles; données locales conservées.'
   } finally {
     loading.value = false
+    catalogCheckRunning = false
   }
 }
 
-function isForceFullSyncRequested(): boolean {
-  try {
-    if (localStorage.getItem(FORCE_FULL_SYNC_KEY) === '1') return true
-  } catch {
-    // Fall back to the URL flag below.
-  }
-  return new URLSearchParams(window.location.search).get(FORCE_FULL_SYNC_PARAM) === '1'
-}
-
-function clearForceFullSyncRequest(): void {
-  try {
-    localStorage.removeItem(FORCE_FULL_SYNC_KEY)
-  } catch {
-    // Best effort only.
-  }
-  const url = new URL(window.location.href)
-  if (url.searchParams.has(FORCE_FULL_SYNC_PARAM)) {
-    url.searchParams.delete(FORCE_FULL_SYNC_PARAM)
-    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
-  }
-}
-
-function resetSyncProgress(phase: string): void {
-  if (syncHideTimer) {
-    window.clearTimeout(syncHideTimer)
-    syncHideTimer = undefined
-  }
-  syncTasks.value = createSyncTasks()
-  syncStartedAt.value = Date.now()
-  syncUpdatedAt.value = Date.now()
-  syncMeasuredSpeed.value = 0
-  syncExternalWait.value = false
-  syncSpeedSamples = [{ at: syncStartedAt.value, bytesDone: 0 }]
-  syncPhase.value = phase
-  syncVisible.value = true
-}
-
-function completeSyncProgress(phase: string, hideDelay = 900): void {
-  syncPhase.value = phase
-  syncUpdatedAt.value = Date.now()
-  if (syncHideTimer) window.clearTimeout(syncHideTimer)
-  syncHideTimer = window.setTimeout(() => {
-    syncVisible.value = false
-    syncExternalWait.value = false
-    syncHideTimer = undefined
-  }, hideDelay)
-}
-
-function recordSyncSpeedSample(): void {
-  const now = Date.now()
-  const bytesDone = syncTotals.value.bytesDone
-  syncSpeedSamples.push({ at: now, bytesDone })
-  syncSpeedSamples = syncSpeedSamples.filter((sample) => now - sample.at <= 15_000)
-  const first = syncSpeedSamples[0]
-  const last = syncSpeedSamples[syncSpeedSamples.length - 1]
-  if (!first || !last || last.at <= first.at || last.bytesDone <= first.bytesDone) {
-    syncMeasuredSpeed.value = 0
-    return
-  }
-  syncMeasuredSpeed.value = (last.bytesDone - first.bytesDone) / ((last.at - first.at) / 1000)
-}
-
-function updateSyncTask(key: SyncTaskKey, patch: Partial<Omit<SyncTaskState, 'key' | 'label'>>): void {
-  syncTasks.value = {
-    ...syncTasks.value,
-    [key]: {
-      ...syncTasks.value[key],
-      ...patch,
-    },
-  }
-  syncUpdatedAt.value = Date.now()
-  recordSyncSpeedSample()
-}
-
-function isSyncTaskKey(key: string): key is SyncTaskKey {
-  return key === 'items' || key === 'recipes' || key === 'itemSets' || key === 'characteristics' || key === 'images' || key === 'statIcons'
-}
-
-function handleSyncProgress(event: QuestSyncProgressEvent | string): void {
-  if (typeof event === 'string') {
-    syncPhase.value = event
-    status.value = event
-    syncUpdatedAt.value = Date.now()
-    return
-  }
-  if (event.kind === 'message') {
-    syncPhase.value = event.message
-    status.value = event.message
-    syncUpdatedAt.value = Date.now()
-    return
-  }
-  if (event.kind === 'images') {
-    updateSyncTask('images', {
-      done: event.done,
-      total: event.total,
-      bytesDone: event.bytesDone,
-      bytesTotal: event.bytesTotal,
-    })
-    status.value = `Images ${formatQuantity(event.done)} / ${formatQuantity(event.total)}`
-    return
-  }
-  if (event.kind === 'statIcons') {
-    updateSyncTask('statIcons', {
-      done: event.done,
-      total: event.total,
-      bytesDone: event.bytesDone,
-      bytesTotal: event.bytesTotal,
-    })
-    status.value = `Icônes stats ${formatQuantity(event.done)} / ${formatQuantity(event.total)}`
-    return
-  }
-  if (!isSyncTaskKey(event.endpoint)) return
-  updateSyncTask(event.endpoint, {
-    done: event.done,
-    total: event.total,
-    bytesDone: event.bytesDone,
-  })
-  status.value = `${event.label || syncTaskLabels[event.endpoint]} ${formatQuantity(event.done)} / ${formatQuantity(event.total)}`
-}
-
-function seedSharedSyncStatus(event: any): void {
-  const remote = event.remote || {}
-  if (remote.items?.total) updateSyncTask('items', { done: 0, total: Number(remote.items.total), bytesDone: 0 })
-  if (remote.recipes?.total) updateSyncTask('recipes', { done: 0, total: Number(remote.recipes.total), bytesDone: 0 })
-  if (remote.itemSets?.total) updateSyncTask('itemSets', { done: 0, total: Number(remote.itemSets.total), bytesDone: 0 })
-  if (remote.characteristics?.total) updateSyncTask('characteristics', { done: 0, total: Number(remote.characteristics.total), bytesDone: 0 })
-  if (event.missingImages) {
-    updateSyncTask('images', {
-      done: 0,
-      total: Number(event.missingImages),
-      bytesDone: 0,
-      bytesTotal: Number(event.missingImages) * ESTIMATED_IMAGE_BYTES,
-    })
-  }
-  if (event.missingStatIcons) updateSyncTask('statIcons', { done: 0, total: Number(event.missingStatIcons), bytesDone: 0 })
-  status.value = event.needsSync ? `Mise à jour disponible : ${(event.labels || []).join(', ')}` : 'Base Dofus commune déjà synchronisée'
-}
-
-function handleSharedSyncEnginePayload(payload: string): void {
-  const event = JSON.parse(payload)
-  if (event.kind === 'status') {
-    seedSharedSyncStatus(event)
-    return
-  }
-  if (event.kind === 'complete') {
-    status.value = event.changed ? 'Base Dofus commune synchronisée' : 'Base Dofus commune déjà synchronisée'
-    return
-  }
-  if (event.kind === 'error') {
-    status.value = `Synchronisation impossible : ${event.message}`
-    return
-  }
-  if (event.kind === 'message' || event.kind === 'endpoint' || event.kind === 'images' || event.kind === 'statIcons') {
-    handleSyncProgress(event as QuestSyncProgressEvent)
-  }
-}
-
-async function runSharedSyncEngine(appName: string, force: boolean): Promise<void> {
-  const [{ invoke }, { listen }] = await Promise.all([
-    import('@tauri-apps/api/core'),
-    import('@tauri-apps/api/event'),
-  ])
-  const unlisten = await listen<string>('shared-sync-event', (event) => {
-    try {
-      handleSharedSyncEnginePayload(event.payload)
-    } catch (error) {
-      console.error('[QuestPlanner] shared sync event parse failed', error, event.payload)
-    }
-  })
-  try {
-    await invoke('run_shared_sync_engine', { appName, force })
-  } finally {
-    unlisten()
-  }
-}
-
-async function waitForSyncDialogPaint(): Promise<void> {
-  await nextTick()
-  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms))
+function startSharedCatalogPolling(): void {
+  if (sharedCatalogPollTimer) return
+  sharedCatalogPollTimer = window.setInterval(() => {
+    if (waitingForCatalog.value) void reloadData()
+  }, 2000)
 }
 
 function externalSyncMessage(lock: SharedSyncLock): string {
-  const phase = lock.phase ? ` (${lock.phase})` : ''
-  return `${lock.app} met à jour la base Dofus commune${phase}...`
-}
-
-async function waitForExternalSharedSync(lock: SharedSyncLock): Promise<void> {
-  resetSyncProgress(externalSyncMessage(lock))
-  syncExternalWait.value = true
-  status.value = externalSyncMessage(lock)
-  await waitForSyncDialogPaint()
-  let activeLock: SharedSyncLock | null = lock
-  while (activeLock) {
-    syncPhase.value = externalSyncMessage(activeLock)
-    await sleep(2000)
-    activeLock = await readSharedSyncLock().catch(() => null)
-    if (!activeLock) {
-      syncPhase.value = 'Synchronisation commune presque terminée...'
-      await sleep(EXTERNAL_SYNC_IDLE_CONFIRM_MS)
-      activeLock = await readSharedSyncLock().catch(() => null)
-    }
-  }
-  syncPhase.value = 'Synchronisation commune terminée, vérification locale...'
-  data.value = await loadQuestPlannerData()
-  await ensureVisibleCachedImageUrls().catch(() => {})
-}
-
-async function waitForStartupSharedSync(): Promise<boolean> {
-  const lock = await readSharedSyncLock().catch(() => null)
-  if (!lock) return false
-  await waitForExternalSharedSync(lock)
-  completeSyncProgress('Synchronisation commune terminée')
-  return true
+  const phase = lock.phase ? ' (' + lock.phase + ')' : ''
+  if (lock.phase === 'app-update') return 'DofusCompanion installe ou met à jour une application. QuestPlanner attend la fin de l’opération.'
+  return lock.app + ' effectue une opération partagée' + phase + '. QuestPlanner attend la fin de l’opération.'
 }
 
 async function checkLocalDataStatus(): Promise<void> {
   if (!data.value) return
   try {
-    if (isForceFullSyncRequested()) {
-      await syncDatabases(true)
-      return
-    }
     const info = await checkQuestPlannerDataStatus(data.value)
-    if (info.needsSync) {
-      status.value = `Mise à jour disponible (${info.missingLabels.join(', ')})`
-      const supportLabels = info.missingLabels.filter((label) => label === 'items' || label === 'recettes' || label === 'panoplies')
-      const curatedLabels = info.missingLabels.filter((label) => label === 'quêtes' || label === 'succès' || label === 'catégories')
-      if (supportLabels.length) {
-        await syncDatabases(false)
-        return
-      }
-      if (info.missingLabels.includes('images')) {
-        await syncImagesOnly()
-        return
-      }
-      if (curatedLabels.length) {
-        status.value = `Mise à jour quêtes/succès détectée (${curatedLabels.join(', ')}) : import manuel requis`
-      }
+    if (info.needsReview) {
+      status.value = 'Écart de volume détecté pour les données de quêtes (' + info.missingLabels.join(', ')
+        + '). La source de vérité n’étant pas définie pour chaque quête, aucun import automatique n’est lancé.'
       return
     }
-    status.value = `Données locales à jour : ${info.localQuestTotal} quêtes, ${info.localAchievementTotal} succès, ${info.localItemTotal} items, ${info.localRecipeTotal} recettes`
+    status.value = 'Données de quêtes chargées : ' + formatQuantity(info.localQuestTotal) + ' quêtes, '
+      + formatQuantity(info.localAchievementTotal) + ' succès, '
+      + formatQuantity(info.localQuestCategoryTotal) + ' catégories. Comparaison DofusDB : mêmes volumes.'
   } catch {
-    status.value = `Données locales chargées : ${questCount.value} quêtes, ${achievementCount.value} succès, ${itemCount.value} items, ${recipeCount.value} recettes`
-  }
-}
-
-async function syncImagesOnly(): Promise<void> {
-  await syncDatabases(false)
-}
-
-async function syncDatabases(forceFullSync = false): Promise<void> {
-  if (syncing.value) return
-  syncing.value = true
-  const phase = forceFullSync ? 'Synchronisation complète forcée...' : 'Synchronisation de la base Dofus commune...'
-  resetSyncProgress(phase)
-  status.value = phase
-  try {
-    await waitForSyncDialogPaint()
-    await runSharedSyncEngine('QuestPlanner', forceFullSync)
-    data.value = await loadQuestPlannerData()
-    currentEntries.value = []
-    currentAlternativeGroups.value = []
-    checkedItemIds.value = new Set()
-    ownedQuantities.value = {}
-    selectedAlternativeOptionKeys.value = {}
-    craftPlan.value = null
-    craftCheckedKeys.value = new Set()
-    craftOpen.value = false
-    choiceOpen.value = false
-    await ensureVisibleCachedImageUrls()
-    status.value = `Base Dofus commune synchronisée : ${itemCount.value} items, ${recipeCount.value} recettes`
-    completeSyncProgress('Synchronisation terminée')
-    if (forceFullSync) clearForceFullSyncRequest()
-  } catch (error) {
-    console.error('[QuestPlanner] shared sync failed', error)
-    status.value = `Erreur sync : ${String(error)}`
-    completeSyncProgress('Synchronisation impossible, données locales conservées', 1600)
-  } finally {
-    syncing.value = false
+    status.value = 'Données chargées : ' + formatQuantity(questCount.value) + ' quêtes, '
+      + formatQuantity(achievementCount.value) + ' succès, '
+      + formatQuantity(itemCount.value) + ' items, '
+      + formatQuantity(recipeCount.value) + ' recettes. Vérification DofusDB indisponible.'
   }
 }
 
@@ -1461,405 +991,114 @@ onMounted(async () => {
   window.addEventListener('wheel', handleOwnedInputWheel, { capture: true, passive: false })
   const savedTheme = localStorage.getItem('questplanner-theme')
   applyTheme(savedTheme === 'light' ? 'light' : 'dark')
-  const loadedFromSharedSync = !isSmokeMode() && await waitForStartupSharedSync()
-  if (loadedFromSharedSync && data.value) {
-    loading.value = false
-    await ensureVisibleCachedImageUrls()
-    status.value = `Données locales chargées : ${questCount.value} quêtes, ${achievementCount.value} succès, ${itemCount.value} items, ${recipeCount.value} recettes`
-    await checkLocalDataStatus()
-  } else {
-    await reloadData()
-  }
-  await checkAppUpdate()
+  await reloadData()
+  if (waitingForCatalog.value) startSharedCatalogPolling()
   scheduleScrollableListUpdate()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('wheel', handleOwnedInputWheel, { capture: true })
+  if (sharedCatalogPollTimer) window.clearInterval(sharedCatalogPollTimer)
 })
 </script>
 
 <template>
-  <div class="app-shell" @click="questSearchOpen = false">
-    <main
-      class="workspace"
-      :class="{ 'craft-mode': craftOpen && craftPlan, 'choice-mode': choiceOpen }"
-      :style="{ '--quest-sidebar-width': questSidebarWidth }"
-    >
-      <aside class="quest-sidebar glass-surface">
-        <section class="quest-top">
-          <section class="search-block" @click.stop>
-            <q-input
-              v-model="questQuery"
-              dense
-              standout
-              clearable
-              placeholder="Rechercher une quête ou un succès..."
-              :disable="loading"
-              @focus="questSearchOpen = true"
-              @update:model-value="questSearchOpen = true"
-              @keyup.enter="addFirstSearchResult"
-            >
-              <template #prepend>
-                <button
-                  class="search-icon-button"
-                  type="button"
-                  :aria-label="themeMode === 'dark' ? 'Passer en mode clair' : 'Passer en mode sombre'"
-                  @click.stop="toggleTheme"
-                >
-                  <q-icon :name="themeMode === 'dark' ? 'light_mode' : 'dark_mode'" />
-                </button>
-                <q-icon name="search" />
-              </template>
+  <main class="planner-app" @click="questSearchOpen = false">
+    <header class="planner-header">
+      <div class="brand-block"><span class="brand-mark material-icons" aria-hidden="true">explore</span><div><p class="brand-eyebrow">DOFUS COMPANION</p><h1>QuestPlanner</h1></div></div>
+      <p class="status-line" role="status" aria-live="polite">{{ status }}</p>
+      <nav class="header-actions" aria-label="Actions de QuestPlanner">
+        <DcAction variant="text" @click="toggleTheme"><span class="material-icons" aria-hidden="true">{{ themeMode === 'dark' ? 'light_mode' : 'dark_mode' }}</span><span>{{ themeMode === 'dark' ? 'Mode clair' : 'Mode sombre' }}</span></DcAction>
+        <DcAction variant="text" @click.stop="parseClipboard"><span class="material-icons" aria-hidden="true">content_paste</span><span>Coller une liste</span></DcAction>
+        <DcAction variant="icon" tone="destructive" aria-label="Vider les quêtes" title="Vider la sélection" @click.stop="clearQuests"><span class="material-icons" aria-hidden="true">delete_sweep</span></DcAction>
+      </nav>
+    </header>
 
-              <template #append>
-                <button
-                  class="search-icon-button"
-                  type="button"
-                  aria-label="Parser"
-                  @click.stop="parseClipboard"
-                >
-                  <q-icon name="content_paste" />
-                </button>
-                <button
-                  class="search-icon-button"
-                  type="button"
-                  aria-label="Vider"
-                  @click.stop="clearQuests"
-                >
-                  <q-icon name="delete_sweep" />
-                </button>
-              </template>
-            </q-input>
+    <section v-if="waitingForCatalog" class="status-card" role="status" aria-live="polite"><span class="material-icons" aria-hidden="true">storage</span><div><strong>Base commune indisponible</strong><p>{{ sharedCatalogMessage }}</p><p>QuestPlanner conserve ses données curatées et ne lance pas l’import des quêtes.</p></div></section>
 
-            <div v-if="showSearchResults" class="search-results">
-              <div class="search-results-scroll">
-                <button
-                  v-for="result in searchResults"
-                  :key="`${result.kind}:${result.kind === 'quest' ? result.questId : result.achievementId}`"
-                  class="result-row"
-                  :class="{ selected: searchResultSelected(result), achievement: result.kind === 'achievement' }"
-                  type="button"
-                  @click="addSearchResult(result)"
-                >
-                  <q-icon :name="result.kind === 'quest' ? 'assignment' : 'emoji_events'" />
-                  <span>{{ result.name }}</span>
-                  <small>{{ searchResultMeta(result) }}</small>
-                </button>
-              </div>
-            </div>
-          </section>
-
-          <div class="panel-heading">
-            <h2>Quêtes sélectionnées</h2>
-            <q-badge rounded>{{ formatQuantity(selectedQuests.length) }}</q-badge>
-          </div>
-        </section>
-
-        <div class="quest-list">
-          <p v-if="!selectedQuests.length" class="empty-state">Aucune quête sélectionnée</p>
-          <article v-for="quest in selectedQuests" :key="quest.questId" class="quest-chip">
-            <button class="quest-link" type="button" @click="openDofusDb('quest', quest.questId)">
-              <span>{{ quest.name }}</span>
-              <small>niv. {{ quest.levelMin }} · {{ quest.categoryName || 'Sans catégorie' }}</small>
-            </button>
-            <q-btn dense round flat icon="close" @click="removeQuest(quest.questId)" />
-          </article>
+    <section class="planner-workspace" :class="{ 'choice-open': choiceOpen, 'craft-open': craftOpen && !!craftPlan }">
+      <DcFrostPanel as="aside" class="workspace-panel quest-sidebar" :style="{ '--dc-surface-radius': 'var(--dc-radius-envelope)' }">
+        <header class="panel-heading"><div><p class="section-eyebrow">JOURNAL</p><h2>Quêtes</h2></div><span class="count-badge">{{ formatQuantity(selectedQuests.length) }}</span></header>
+        <div class="search-controls" @click.stop><label class="field-label" for="quest-search">Rechercher une quête ou un succès</label><DcField id="quest-search" v-model="questQuery" variant="search" placeholder="Nom de quête ou de succès…" :disabled="loading" @focus="questSearchOpen = true" @update:model-value="questSearchOpen = true" @keyup.enter="addFirstSearchResult" /></div>
+        <div v-if="showSearchResults" class="results-panel"><p class="list-heading">Résultats · {{ formatQuantity(searchResults.length) }}</p>
+          <DcScrollArea label="Résultats des quêtes et succès" :gap="8" class="results-scroll">
+            <DcItemAction v-for="result in searchResults" :key="`${result.kind}:${result.kind === 'quest' ? result.questId : result.achievementId}`" class="result-row" :class="{ selected: searchResultSelected(result) }" :disabled="loading" @click="addSearchResult(result)">
+              <template #media><span class="material-icons" aria-hidden="true">{{ result.kind === 'quest' ? 'assignment' : 'emoji_events' }}</span></template>
+              {{ result.name }}
+              <template #metadata>{{ searchResultMeta(result) }}</template>
+              <template #trailing><span class="material-icons" aria-hidden="true">add</span></template>
+            </DcItemAction>
+          </DcScrollArea>
         </div>
-      </aside>
+        <div class="selected-heading"><h3>Quêtes sélectionnées</h3><span>{{ formatQuantity(selectedQuests.length) }}</span></div>
+        <DcScrollArea label="Liste des quêtes sélectionnées" :gap="8" class="quest-list">
+          <p v-if="!selectedQuests.length" class="empty-state">Ajoute une quête, un succès ou colle une liste.</p>
+          <article v-for="quest in selectedQuests" :key="quest.questId" class="selected-row quest-row">
+            <DcItemAction class="quest-identity" @click="openDofusDb('quest', quest.questId)"><template #media><span class="material-icons" aria-hidden="true">assignment</span></template>{{ quest.name }}<template #metadata>niv. {{ quest.levelMin }} · {{ quest.categoryName || 'Sans catégorie' }}</template></DcItemAction>
+            <DcAction tone="destructive" aria-label="Retirer cette quête" title="Retirer cette quête" @click="removeQuest(quest.questId)"><span class="material-icons" aria-hidden="true">close</span></DcAction>
+          </article>
+        </DcScrollArea>
+      </DcFrostPanel>
 
-      <section class="main-board">
-        <div class="item-columns" :aria-hidden="craftOpen && Boolean(craftPlan)">
-          <article
-            v-for="category in CATEGORIES"
-            :key="category"
-            class="item-column glass-surface"
-            :style="{ '--quantity-total-width': quantityTotalWidth(category), '--owned-input-width': quantityInputWidth(category) }"
-          >
-            <header class="column-heading">
-              <h2>{{ categoryTitle(category) }}</h2>
-              <q-badge rounded>{{ categoryProgress(category) }}</q-badge>
-            </header>
+      <section class="category-board" aria-label="Objectifs de quêtes">
+        <header class="board-heading"><div><p class="section-eyebrow">PROGRESSION</p><h2>Objets à récupérer</h2></div>
+          <div class="board-actions"><DcAction variant="text" :disabled="!currentAlternativeGroups.length" :aria-expanded="choiceOpen" @click="toggleChoicePanel"><span class="material-icons" aria-hidden="true">swap_horiz</span><span>Choix · {{ formatQuantity(unresolvedAlternativeGroups.length) }}</span></DcAction><DcAction variant="text" :disabled="!craftTargetCount || loading" :aria-expanded="craftOpen" @click="toggleCraftPlan"><span class="material-icons" aria-hidden="true">construction</span><span>Craft · {{ formatQuantity(craftTargetCount) }}</span></DcAction></div>
+        </header>
+        <div class="category-grid">
+          <DcFrostPanel v-for="category in CATEGORIES" :key="category" as="section" class="category-panel" :style="{ '--quantity-total-width': quantityTotalWidth(category), '--owned-input-width': quantityInputWidth(category), '--dc-surface-radius': 'var(--dc-radius-envelope)' }">
+            <header class="category-heading"><h3>{{ categoryTitle(category) }}</h3><span class="count-badge">{{ categoryProgress(category) }}</span></header>
+            <DcScrollArea v-if="groupedEntries[category].length" :label="categoryTitle(category)" :gap="8" class="item-list">
+              <article v-for="entry in groupedEntries[category]" :key="entry.item_id" class="item-row" :data-item-id="entry.item_id" :class="{ done: isEntryDone(entry) }">
+                <DcCheckControl :model-value="isEntryDone(entry)" :aria-label="`Objectif atteint : ${entry.name}`" @update:model-value="setItemChecked(entry.item_id, $event)" />
+                <div class="quantity-control"><DcField class="owned-input" type="number" variant="text" min="0" :max="entry.quantity" :model-value="entryOwned(entry)" aria-label="Quantité possédée" data-wheel-kind="entry" :data-item-id="entry.item_id" @change="changeEntryOwned(entry, Number(($event.target as HTMLInputElement).value))" /><span class="quantity-total">/ {{ formatQuantity(entry.quantity) }}</span></div>
+                <DcItemAction class="item-identity" @click="openDofusDb('object', entry.item_id)"><template #media><img v-if="imageUrl(entry.image_path, entry.item_id)" :src="imageUrl(entry.image_path, entry.item_id)" alt=""><span v-else class="image-fallback">{{ entry.name.slice(0, 1) }}</span></template>{{ entry.name }}<template #metadata>{{ entryMeta(entry) }}</template></DcItemAction>
+              </article>
+            </DcScrollArea>
+            <p v-else class="empty-state">Aucun objectif dans cette catégorie.</p>
+          </DcFrostPanel>
+        </div>
+      </section>
 
-            <div v-if="groupedEntries[category].length" class="item-list">
-              <article
-                v-for="entry in groupedEntries[category]"
-                :key="entry.item_id"
-                class="item-row"
-                :data-item-id="entry.item_id"
-                :class="{ done: isEntryDone(entry) }"
-              >
-                <input
-                  type="checkbox"
-                  :checked="isEntryDone(entry)"
-                  @change="setItemChecked(entry.item_id, ($event.target as HTMLInputElement).checked)"
-                />
-                <div class="quantity-control">
-                  <input
-                    class="owned-input"
-                    type="number"
-                    min="0"
-                    :max="entry.quantity"
-                    :value="entryOwned(entry)"
-                    data-wheel-kind="entry"
-                    :data-item-id="entry.item_id"
-                    aria-label="Quantité possédée"
-                    @change="changeEntryOwned(entry, Number(($event.target as HTMLInputElement).value))"
-                  />
-                  <span class="quantity-total">/ {{ formatQuantity(entry.quantity) }}</span>
-                </div>
-                <div class="item-card">
-                  <button class="item-link" type="button" @click="openDofusDb('object', entry.item_id)">
-                    <img v-if="imageUrl(entry.image_path, entry.item_id)" :src="imageUrl(entry.image_path, entry.item_id)" alt="" />
-                    <span v-else class="image-fallback">{{ entry.name.slice(0, 1) }}</span>
-                    <span class="item-copy">
-                      <strong>{{ entry.name }}</strong>
-                      <small>{{ entryMeta(entry) }}</small>
-                    </span>
-                  </button>
+      <DcFrostPanel v-if="choiceOpen" as="aside" class="workspace-panel detail-panel choice-panel" :style="{ '--dc-surface-radius': 'var(--dc-radius-envelope)' }">
+        <header class="panel-heading"><div><p class="section-eyebrow">ALTERNATIVES</p><h2>Items à choisir</h2></div><div class="panel-heading-actions"><span class="count-badge">{{ formatQuantity(choiceResolvedCount) }}/{{ formatQuantity(choiceTotalCount) }}</span><DcAction aria-label="Fermer les alternatives" @click="choiceOpen = false"><span class="material-icons" aria-hidden="true">close</span></DcAction></div></header>
+        <div class="detail-sections">
+          <section v-for="category in CATEGORIES" :key="category" class="detail-section"><header class="category-heading"><h3>{{ categoryTitle(category) }}</h3><span>{{ choicePanelProgress(category) }}</span></header>
+            <DcScrollArea :label="`${categoryTitle(category)} : choix possibles`" :gap="8" class="choice-list"><p v-if="!groupedAlternativeGroups[category].length" class="empty-state">Aucun choix.</p>
+              <article v-for="group in groupedAlternativeGroups[category]" :key="group.group_key" class="alternative-row" :class="{ done: isAlternativeGroupResolved(group) }"><p class="alternative-source">{{ group.source_quests.join(', ') }}</p>
+                <div v-for="(option, optionIndex) in group.options" :key="option.option_key" class="alternative-option" :class="{ selected: isAlternativeOptionSelected(group, option.option_key) }">
+                  <p v-if="optionIndex > 0" class="alternative-separator">ou</p>
+                  <DcAction variant="text" :aria-pressed="isAlternativeOptionSelected(group, option.option_key)" @click="selectAlternativeOption(group.group_key, option.option_key)"><span class="material-icons" aria-hidden="true">{{ isAlternativeOptionSelected(group, option.option_key) ? 'radio_button_checked' : 'radio_button_unchecked' }}</span><span>{{ optionIndex === 0 ? 'Option' : 'Alternative' }} {{ optionIndex + 1 }}</span></DcAction>
+                  <DcItemAction v-for="item in option.items" :key="`${option.option_key}:${item.item_id}`" class="alternative-item" @click="openDofusDb('object', item.item_id)"><template #media><img v-if="imageUrl(item.image_path, item.item_id)" :src="imageUrl(item.image_path, item.item_id)" alt=""><span v-else class="image-fallback">{{ item.name.slice(0, 1) }}</span></template>{{ formatQuantity(item.quantity) }} × {{ item.name }}<template #metadata>{{ alternativeItemMeta(item) }}</template></DcItemAction>
                 </div>
               </article>
-
-            </div>
-            <p v-else class="empty-state">Aucun item</p>
-          </article>
+            </DcScrollArea>
+          </section>
         </div>
+      </DcFrostPanel>
 
-        <aside class="choice-panel glass-surface" :class="{ open: choiceOpen }">
-          <button
-            v-if="!choiceOpen"
-            class="choice-rail"
-            type="button"
-            :disabled="!currentAlternativeGroups.length"
-            @click="toggleChoicePanel"
-          >
-            <span class="rail-title">Choix</span>
-            <span class="rail-badge">{{ formatQuantity(unresolvedAlternativeGroups.length) }}</span>
-          </button>
+      <DcFrostPanel v-if="craftOpen && craftPlan" as="aside" class="workspace-panel detail-panel craft-panel" :style="{ '--dc-surface-radius': 'var(--dc-radius-envelope)' }">
+        <header class="panel-heading"><div><p class="section-eyebrow">FABRICATION</p><h2>Plan de craft</h2></div><div class="panel-heading-actions"><span class="count-badge">{{ formatQuantity(craftCheckedCount) }}/{{ formatQuantity(displayedCraftLines.length) }}</span><DcAction aria-label="Fermer le plan" @click="craftOpen = false"><span class="material-icons" aria-hidden="true">close</span></DcAction></div></header>
+        <div v-if="craftPanels.length" class="detail-sections">
+          <section v-for="section in craftPanels" :key="section.key" class="detail-section craft-section" :style="{ '--quantity-total-width': craftQuantityTotalWidth(section.lines), '--owned-input-width': craftQuantityInputWidth(section.lines) }"><header class="category-heading"><h3>{{ section.title }}</h3><span>{{ craftPanelProgress(section) }}</span></header>
+            <DcScrollArea :label="section.title" :gap="8" class="craft-list"><p v-if="!section.lines.length" class="empty-state">Aucun item.</p>
+              <article v-for="line in section.lines" :key="line.line_key" class="craft-row" :data-item-id="line.item_id" :data-craft-line-key="line.line_key" :data-progress="craftLineProgress(line)" :data-quantity="line.quantity" :class="{ done: craftRowState(line).done }">
+                <DcCheckControl :model-value="craftLineChecked(line)" :aria-label="`Ligne de craft terminée : ${line.name}`" @update:model-value="setCraftChecked(line, $event)" />
+                <div class="quantity-control"><DcField class="owned-input" type="number" variant="text" min="0" :max="line.quantity" :model-value="craftLineProgress(line)" aria-label="Quantité validée" data-wheel-kind="craft" :data-line-key="line.line_key" @change="changeCraftOwned(line, Number(($event.target as HTMLInputElement).value))" /><span class="quantity-total">/ {{ formatQuantity(line.quantity) }}</span></div>
+                <DcItemAction class="item-identity" @click="openDofusDb('object', line.item_id)"><template #media><img v-if="imageUrl(line.image_path, line.item_id)" :src="imageUrl(line.image_path, line.item_id)" alt=""><span v-else class="image-fallback">{{ line.name.slice(0, 1) }}</span></template>{{ line.name }}<template #metadata>{{ craftMeta(line) }}</template></DcItemAction>
+              </article>
+            </DcScrollArea>
+          </section>
+        </div>
+        <p v-else class="empty-state">Aucune ligne de craft.</p>
+      </DcFrostPanel>
+    </section>
 
-          <div v-else class="choice-expanded">
-            <header class="craft-heading">
-              <q-btn dense round flat icon="close" @click="choiceOpen = false" />
-              <h2>Items à choisir</h2>
-              <q-badge rounded color="primary">{{ formatQuantity(choiceResolvedCount) }}/{{ formatQuantity(choiceTotalCount) }}</q-badge>
-            </header>
-
-            <div class="choice-grid">
-              <section v-for="category in CATEGORIES" :key="category" class="choice-section">
-                <header>
-                  <h3>{{ categoryTitle(category) }}</h3>
-                  <span>{{ choicePanelProgress(category) }}</span>
-                </header>
-
-                <div class="choice-list">
-                  <p v-if="!groupedAlternativeGroups[category].length" class="empty-state compact">Aucun choix</p>
-                  <article
-                    v-for="group in groupedAlternativeGroups[category]"
-                    :key="group.group_key"
-                    class="alternative-row"
-                    :class="{ done: isAlternativeGroupResolved(group) }"
-                  >
-                    <div class="alternative-card">
-                      <header>
-                        <span>{{ group.source_quests.join(', ') }}</span>
-                      </header>
-
-                      <div class="alternative-options">
-                        <template v-for="(option, optionIndex) in group.options" :key="option.option_key">
-                          <div v-if="optionIndex > 0" class="alternative-separator"><span>ou</span></div>
-                          <div
-                            class="alternative-option"
-                            :class="{ selected: isAlternativeOptionSelected(group, option.option_key) }"
-                          >
-                            <button
-                              class="alternative-select"
-                              type="button"
-                              :aria-pressed="isAlternativeOptionSelected(group, option.option_key)"
-                              @click="selectAlternativeOption(group.group_key, option.option_key)"
-                            >
-                              <span aria-hidden="true"></span>
-                            </button>
-                            <button
-                              v-for="item in option.items"
-                              :key="`${option.option_key}:${item.item_id}`"
-                              class="alternative-item"
-                              type="button"
-                              @click="openDofusDb('object', item.item_id)"
-                            >
-                              <img v-if="imageUrl(item.image_path, item.item_id)" :src="imageUrl(item.image_path, item.item_id)" alt="" />
-                              <span v-else class="image-fallback">{{ item.name.slice(0, 1) }}</span>
-                              <span class="item-copy">
-                                <strong>{{ formatQuantity(item.quantity) }} x {{ item.name }}</strong>
-                                <small>{{ alternativeItemMeta(item) }}</small>
-                              </span>
-                            </button>
-                          </div>
-                        </template>
-                      </div>
-                    </div>
-                  </article>
-                </div>
-              </section>
-            </div>
-          </div>
-        </aside>
-
-        <aside class="craft-panel glass-surface" :class="{ open: craftOpen && craftPlan }">
-          <button
-            v-if="!craftOpen || !craftPlan"
-            class="craft-rail"
-            type="button"
-            :disabled="!craftTargetCount"
-            @click="toggleCraftPlan"
-          >
-            <span class="rail-title">Plan craft</span>
-            <span class="rail-badge">{{ formatQuantity(craftTargetCount) }}</span>
-          </button>
-
-          <div v-else class="craft-expanded">
-            <header class="craft-heading">
-              <q-btn dense round flat icon="close" @click="craftOpen = false" />
-              <h2>Plan de craft</h2>
-              <q-badge rounded color="primary">{{ formatQuantity(craftCheckedCount) }}/{{ formatQuantity(displayedCraftLines.length) }}</q-badge>
-            </header>
-
-            <div v-if="craftPanels.length" class="craft-grid">
-              <section
-                v-for="section in craftPanels"
-                :key="section.key"
-                class="craft-section"
-                :style="{ '--quantity-total-width': craftQuantityTotalWidth(section.lines), '--owned-input-width': craftQuantityInputWidth(section.lines) }"
-              >
-                <header>
-                  <h3>{{ section.title }}</h3>
-                  <span>{{ craftPanelProgress(section) }}</span>
-                </header>
-
-                <div class="craft-list">
-                  <p v-if="!section.lines.length" class="empty-state compact">Aucun item</p>
-                  <article
-                    v-for="line in section.lines"
-                    :key="line.line_key"
-                    class="craft-row"
-                    :data-item-id="line.item_id"
-                    :data-craft-line-key="line.line_key"
-                    :data-progress="craftLineProgress(line)"
-                    :data-quantity="line.quantity"
-                    :class="{ done: craftRowState(line).done }"
-                  >
-                    <input
-                      type="checkbox"
-                      :checked="craftLineChecked(line)"
-                      @change="setCraftChecked(line, ($event.target as HTMLInputElement).checked)"
-                    />
-                    <div class="quantity-control">
-                      <input
-                        class="owned-input"
-                        type="number"
-                        min="0"
-                        :max="line.quantity"
-                        :value="craftLineProgress(line)"
-                        data-wheel-kind="craft"
-                        :data-line-key="line.line_key"
-                        aria-label="Quantité validée"
-                        @change="changeCraftOwned(line, Number(($event.target as HTMLInputElement).value))"
-                      />
-                      <span class="quantity-total">/ {{ formatQuantity(line.quantity) }}</span>
-                    </div>
-                    <div class="item-card">
-                      <button class="item-link" type="button" @click="openDofusDb('object', line.item_id)">
-                        <img v-if="imageUrl(line.image_path, line.item_id)" :src="imageUrl(line.image_path, line.item_id)" alt="" />
-                        <span v-else class="image-fallback">{{ line.name.slice(0, 1) }}</span>
-                        <span class="item-copy">
-                          <strong>{{ line.name }}</strong>
-                          <small>{{ craftMeta(line) }}</small>
-                        </span>
-                      </button>
-                    </div>
-                  </article>
-                </div>
-              </section>
-            </div>
-
-            <p v-else class="empty-state">Aucune ligne de craft</p>
-          </div>
-        </aside>
-      </section>
-    </main>
-
-    <div v-if="syncVisible" class="sync-dialog catalog-sync-dialog">
-      <section class="sync-card sync-progress-card glass-surface" role="status" aria-live="polite">
-        <header class="sync-progress-head">
-          <div>
-            <span>Synchronisation des données DofusDB</span>
-            <h2>{{ syncPhase }}</h2>
-          </div>
-          <strong v-if="!syncExternalWait">{{ syncPercent }}%</strong>
-        </header>
-        <template v-if="!syncExternalWait">
-          <div class="sync-progress-track">
-            <span :style="{ width: `${syncPercent}%` }"></span>
-          </div>
-          <div class="sync-progress-rows">
-            <div v-for="task in syncRows" :key="task.key" class="sync-progress-row">
-              <span>{{ task.label }}</span>
-              <strong>{{ formatQuantity(task.done) }} / {{ formatQuantity(task.total) }}</strong>
-            </div>
-          </div>
-          <div class="sync-progress-details" aria-label="Détails du téléchargement">
-            <span v-for="detail in syncDownloadDetails" :key="detail.label">
-              {{ detail.label }} :
-              <strong>{{ detail.value }}</strong>
-            </span>
-          </div>
-        </template>
-        <p v-else>Cette app attend que la synchronisation commune se termine.</p>
-      </section>
-    </div>
-
-    <div v-if="showAppUpdatePrompt && appUpdate && !syncVisible" class="sync-dialog">
-      <div class="sync-card glass-surface">
-        <h2>Mise à jour nécessaire</h2>
-        <p>
-          La version {{ appUpdate.version }} est disponible. QuestPlanner doit l'installer maintenant,
-          puis l'application redémarre toute seule.
-        </p>
-        <p v-if="appUpdateProgress" class="update-progress">{{ appUpdateProgress }}</p>
-      </div>
-    </div>
-
-    <div v-if="activeChoiceRule" class="choice-dialog">
-      <div class="choice-card glass-surface">
-        <header>
-          <div>
-            <span class="choice-kicker">Choix requis</span>
-            <h2>{{ activeChoiceRule.title }}</h2>
-          </div>
-          <q-btn dense round flat icon="close" @click="cancelAchievementChoice" />
-        </header>
+    <div v-if="activeChoiceRule" class="modal-layer" role="presentation">
+      <DcFrostOverlay class="choice-dialog" role="dialog" aria-modal="true" aria-labelledby="achievement-choice-title" :style="{ '--dc-surface-radius': 'var(--dc-radius-envelope)' }">
+        <header class="dialog-heading"><div><p class="section-eyebrow">CHOIX REQUIS</p><h2 id="achievement-choice-title">{{ activeChoiceRule.title }}</h2></div><DcAction aria-label="Fermer" @click="cancelAchievementChoice"><span class="material-icons" aria-hidden="true">close</span></DcAction></header>
         <p>{{ activeChoiceRule.subtitle }}</p>
-
-        <div class="choice-options" :class="{ many: activeChoiceRule.options.length > 8 }">
-          <button
-            v-for="option in activeChoiceRule.options"
-            :key="option.key"
-            class="choice-option"
-            :class="option.visualClass"
-            type="button"
-            @click="selectAchievementOption(option)"
-          >
-            <span class="choice-visual">
-              <img v-if="imageUrl(option.icon)" :src="imageUrl(option.icon)" alt="" />
-              <q-icon v-else :name="option.materialIcon || 'route'" />
-            </span>
-            <span class="choice-copy">
-              <strong>{{ option.label }}</strong>
-              <small>{{ option.description }}</small>
-              <em>{{ option.questIds.length > 1 ? `${option.questIds.length} quêtes` : '1 quête' }}</em>
-            </span>
-          </button>
-        </div>
-      </div>
+        <DcScrollArea label="Choix de succès" :gap="8" class="achievement-options"><DcItemAction v-for="option in activeChoiceRule.options" :key="option.key" class="achievement-option" @click="selectAchievementOption(option)"><template #media><img v-if="imageUrl(option.icon)" :src="imageUrl(option.icon)" alt=""><span v-else class="material-icons" aria-hidden="true">{{ option.materialIcon || 'route' }}</span></template>{{ option.label }}<template #metadata>{{ option.description }} · {{ option.questIds.length > 1 ? `${option.questIds.length} quêtes` : '1 quête' }}</template><template #trailing><span class="material-icons" aria-hidden="true">arrow_forward</span></template></DcItemAction></DcScrollArea>
+      </DcFrostOverlay>
     </div>
-  </div>
+  </main>
 </template>
