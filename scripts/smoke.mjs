@@ -1,6 +1,7 @@
 import { chromium } from 'playwright-core'
 import os from 'node:os'
 import path from 'node:path'
+import { readFile } from 'node:fs/promises'
 
 const edgePath = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
 const url = process.env.QUESTPLANNER_URL || 'http://127.0.0.1:5174'
@@ -17,6 +18,103 @@ function trackErrors(page) {
     if (message.type() === 'error') browserErrors.push(message.text())
   })
   page.on('pageerror', (error) => browserErrors.push(error.message))
+}
+
+async function buildSmokeCatalog() {
+  const catalogPath = process.env.QUESTPLANNER_CATALOG_PATH
+    || (process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'DofusCompanionData', 'catalog', 'catalog.json')
+      : '')
+  if (!catalogPath) {
+    throw new Error('Définis QUESTPLANNER_CATALOG_PATH ou lance le smoke sous Windows après DofusCompanion.')
+  }
+
+  const sourceCatalog = JSON.parse(await readFile(catalogPath, 'utf8'))
+  if (sourceCatalog.metadata?.shared_sync_state !== 'complete') {
+    throw new Error('Le catalogue DofusCompanion est absent ou incomplet : ' + catalogPath)
+  }
+
+  const quests = JSON.parse(await readFile(new URL('../public/data/quests.json', import.meta.url), 'utf8'))
+  const questLogic = await readFile(new URL('../src/questLogic.ts', import.meta.url), 'utf8')
+  const rulesStart = questLogic.indexOf('export const ACHIEVEMENT_CHOICE_RULES')
+  const rulesEnd = questLogic.indexOf('\n}\n', rulesStart)
+  const rulesSource = questLogic.slice(rulesStart, rulesEnd)
+  const ruleQuestIds = new Set()
+  for (const match of rulesSource.matchAll(/(?:questIds|fixedQuestIds):\s*\[([\d,\s]*)\]/g)) {
+    for (const value of match[1].match(/\d+/g) || []) ruleQuestIds.add(Number(value))
+  }
+
+  const smokeQuestNames = new Set([
+    'Hôtel de glace',
+    "Wogew l'hewmite",
+    'Aventure miniature',
+    'À la croisée des mondes',
+    'Maudite disparition',
+    'Du pain pour les braves',
+    'Sur fond de crise',
+    "L'odeur devant le seuil",
+  ])
+  const imageIds = new Set()
+  const itemIds = new Set()
+  const foundQuestNames = new Set()
+  for (const quest of Object.values(quests)) {
+    const questId = Number(quest.id)
+    const isSmokeQuest = smokeQuestNames.has(quest.name)
+    const isChoiceQuest = ruleQuestIds.has(questId)
+    if (!isSmokeQuest && !isChoiceQuest) continue
+    if (isSmokeQuest) foundQuestNames.add(quest.name)
+    for (const itemId of [...(quest.need_items || []), ...(quest.craft_targets || [])]) {
+      itemIds.add(Number(itemId))
+    }
+    for (const group of quest.need_item_groups || []) {
+      for (const option of group.options || []) {
+        for (const item of option.items || []) {
+          const itemId = Number(item.item_id)
+          itemIds.add(itemId)
+          imageIds.add(itemId)
+        }
+      }
+    }
+  }
+  const missingQuestNames = [...smokeQuestNames].filter((name) => !foundQuestNames.has(name))
+  if (missingQuestNames.length) {
+    throw new Error('Quêtes de smoke absentes des données locales : ' + missingQuestNames.join(', '))
+  }
+
+  const items = {}
+  const recipes = {}
+  const pending = [...itemIds]
+  while (pending.length) {
+    const itemId = Number(pending.pop())
+    if (!Number.isFinite(itemId) || items[String(itemId)]) continue
+    const item = sourceCatalog.items?.[String(itemId)]
+    if (!item) throw new Error('Item absent du catalogue DofusCompanion : ' + itemId)
+    items[String(itemId)] = {
+      ...item,
+      image_path: '',
+      image_url: imageIds.has(itemId) ? item.image_url || 'smoke-fixture' : item.image_url || '',
+    }
+    const recipe = sourceCatalog.recipes?.[String(itemId)]
+    if (recipe) {
+      recipes[String(itemId)] = recipe
+      for (const ingredientId of recipe.ingredient_ids || []) pending.push(Number(ingredientId))
+    }
+  }
+
+  return {
+    catalog: {
+      items,
+      recipes,
+      itemSets: {},
+      metadata: {
+        shared_sync_state: 'complete',
+        item_total: Object.keys(items).length,
+        recipe_total: Object.keys(recipes).length,
+      },
+      sortMetadata: { harvestables: {}, resourceOrigins: {} },
+    },
+    imageIds: [...imageIds].filter((itemId) => Boolean(items[String(itemId)]?.image_url)),
+  }
 }
 
 async function closeChoice(page) {
@@ -62,6 +160,35 @@ try {
         request.onblocked = () => resolve(null)
       }),
   )
+  const smokeCatalog = await buildSmokeCatalog()
+  const placeholderImage = (await readFile(new URL('../public/choice-icons/classes/symbol_1.png', import.meta.url))).toString('base64')
+  await resetPage.evaluate(({ catalog, imageIds, imageBase64 }) => new Promise((resolve, reject) => {
+    const request = indexedDB.open('questplanner-quasar', 2)
+    request.onupgradeneeded = () => {
+      const database = request.result
+      if (!database.objectStoreNames.contains('json')) database.createObjectStore('json')
+      if (!database.objectStoreNames.contains('images')) database.createObjectStore('images')
+    }
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => {
+      const database = request.result
+      const transaction = database.transaction(['json', 'images'], 'readwrite')
+      transaction.objectStore('json').put(catalog, 'catalog')
+      const bytes = Uint8Array.from(atob(imageBase64), (character) => character.charCodeAt(0))
+      const image = new Blob([bytes], { type: 'image/png' })
+      const imageStore = transaction.objectStore('images')
+      for (const itemId of imageIds) imageStore.put(image, itemId)
+      transaction.oncomplete = () => {
+        database.close()
+        resolve(null)
+      }
+      transaction.onerror = () => reject(transaction.error)
+    }
+  }), {
+    catalog: smokeCatalog.catalog,
+    imageIds: smokeCatalog.imageIds,
+    imageBase64: placeholderImage,
+  })
   await resetPage.close()
 
   const page = await context.newPage()

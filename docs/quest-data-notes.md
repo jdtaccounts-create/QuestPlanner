@@ -2,6 +2,10 @@
 
 This file records maintainer-facing decisions for curated quest requirements. It is not displayed in the app.
 
+## Import status
+
+The repository does not yet contain a source-of-truth register for each quest. Keep quest importing and source selection on hold until that register is available. The `sync:achievements` and `sync:data` scripts remain maintainer tools and are not run by QuestPlanner at startup. The individual decision below applies only to quests 581 and 582.
+
 ## Frigost craft quests 581 and 582
 
 Date: 2026-07-09
